@@ -23,7 +23,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 
-const { attachTerminal } = require("./lib/terminal");
+const { attachTerminal, isAllowedLocalOrigin } = require("./lib/terminal");
 const { migrateBrief } = require("./lib/brief-migrate");
 const { convertDocument, extractContent, NEEDS_CONVERSION } = require("./lib/documents");
 const { isWorkIQAvailable, checkWorkIQAuth, runQueriesBatched, buildQueries, deduplicateDocuments, assembleContextFile, extractSharePointUrls, downloadAndConvertFiles, escapeMd } = require("./lib/workiq");
@@ -33,6 +33,11 @@ const {
   getProject,
   getDocStatus,
   humanizeName,
+  safePathSegment,
+  resolveWithin,
+  resolveProjectPath,
+  resolveChildPath,
+  invalidPath,
 } = require("./lib/projects");
 
 // ---------------------------------------------------------------------------
@@ -72,19 +77,58 @@ const PORT = parseInt(process.env.PORT, 10) || 8000;
 
 const app = express();
 const server = http.createServer(app);
+const allowedBrowserOrigins = new Set([
+  `http://localhost:${PORT}`,
+  `http://127.0.0.1:${PORT}`,
+  "http://localhost:8080",
+  "http://127.0.0.1:8080",
+]);
 
 // CORS: restricted to localhost origins
 app.use(
   cors({
-    origin: [
-      `http://localhost:${PORT}`,
-      `http://127.0.0.1:${PORT}`,
-      "http://localhost:8080", // Vite dev server
-    ],
+    origin: [...allowedBrowserOrigins],
   })
 );
 
+function enforceTrustedBrowserOrigin(req, res, next) {
+  const origin = req.get("Origin");
+  if (
+    origin &&
+    !["GET", "HEAD", "OPTIONS"].includes(req.method) &&
+    !allowedBrowserOrigins.has(origin)
+  ) {
+    return res.status(403).json({ detail: "Untrusted browser origin" });
+  }
+  return next();
+}
+
+app.use("/api", enforceTrustedBrowserOrigin);
 app.use(express.json({ limit: "10mb" }));
+
+const rateLimitBuckets = new Map();
+const rateLimitWindowMs = 60_000;
+const rateLimitMaximum = 300;
+
+function apiRateLimit(req, res, next) {
+  const now = Date.now();
+  const key = req.ip || req.socket.remoteAddress || "unknown";
+  const bucket = rateLimitBuckets.get(key);
+  if (!bucket || now >= bucket.resetAt) {
+    rateLimitBuckets.set(key, { count: 1, resetAt: now + rateLimitWindowMs });
+    return next();
+  }
+
+  bucket.count += 1;
+  if (bucket.count > rateLimitMaximum) {
+    const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    res.setHeader("Retry-After", String(retryAfter));
+    return res.status(429).json({ detail: "Too many requests" });
+  }
+  next();
+}
+
+app.use("/api", apiRateLimit);
 
 // File upload via multer — disk storage, 50MB limit
 const upload = multer({
@@ -96,22 +140,44 @@ const upload = multer({
 // WebSocket terminal — same port, /ws path
 // ---------------------------------------------------------------------------
 
-const wss = new WebSocketServer({ server, path: "/ws" });
+const wss = new WebSocketServer({
+  server,
+  path: "/ws",
+  maxPayload: 64 * 1024,
+  verifyClient: ({ origin }) => isAllowedLocalOrigin(origin),
+});
 attachTerminal(wss, BASE_DIR);
 
 // ---------------------------------------------------------------------------
 // Helpers — path safety
 // ---------------------------------------------------------------------------
 
-/** Sanitize a route parameter to prevent path traversal */
-function safeSlug(param) {
-  return param.replace(/[^\w-]/g, "");
+function projectFolder(projectId) {
+  return resolveProjectPath(BUILD_GUIDES, projectId);
 }
 
-/** Verify resolved path is within the expected base directory */
-function assertWithin(base, target) {
-  const resolvedBase = path.resolve(base) + path.sep;
-  return path.resolve(target).startsWith(resolvedBase);
+function agentFolder(projectId, agentId) {
+  return resolveChildPath(
+    resolveWithin(projectFolder(projectId), "agents"),
+    agentId,
+    "agent ID"
+  );
+}
+
+function docsFolder(projectId) {
+  return resolveWithin(projectFolder(projectId), "docs");
+}
+
+function documentPath(projectId, filename) {
+  return resolveChildPath(docsFolder(projectId), filename, "document name");
+}
+
+function safeFileExtension(filename) {
+  const extension = path.extname(filename).toLowerCase();
+  if (extension && !/^\.[a-z0-9]+$/.test(extension)) {
+    throw invalidPath("Invalid file extension");
+  }
+  return extension;
 }
 
 // ---------------------------------------------------------------------------
@@ -155,7 +221,7 @@ app.post("/api/projects", (req, res) => {
   const folderName = name.replace(/ /g, "-").replace(/[^\w-]/g, "");
   if (!folderName) return res.status(400).json({ detail: "Invalid project name" });
 
-  const folder = path.join(BUILD_GUIDES, folderName);
+  const folder = projectFolder(folderName);
   if (fs.existsSync(folder)) {
     return res.json({
       id: folderName,
@@ -165,7 +231,7 @@ app.post("/api/projects", (req, res) => {
     });
   }
 
-  fs.mkdirSync(path.join(folder, "docs"), { recursive: true });
+  fs.mkdirSync(docsFolder(folderName), { recursive: true });
 
   res.json({
     id: folderName,
@@ -176,9 +242,9 @@ app.post("/api/projects", (req, res) => {
 });
 
 app.delete("/api/projects/:projectId", (req, res) => {
-  const projectId = safeSlug(req.params.projectId);
-  const folder = path.join(BUILD_GUIDES, projectId);
-  if (!assertWithin(BUILD_GUIDES, folder) || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
+  const projectId = safePathSegment(req.params.projectId, "project ID");
+  const folder = projectFolder(projectId);
+  if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${projectId}' not found` });
   }
   fs.rmSync(folder, { recursive: true, force: true });
@@ -188,12 +254,12 @@ app.delete("/api/projects/:projectId", (req, res) => {
 // --- Agents ---
 
 app.get("/api/projects/:projectId/agents/:agentId", (req, res) => {
-  const agentDir = path.join(BUILD_GUIDES, req.params.projectId, "agents", req.params.agentId);
+  const agentDir = agentFolder(req.params.projectId, req.params.agentId);
   if (!fs.existsSync(agentDir) || !fs.statSync(agentDir).isDirectory()) {
     return res.status(404).json({ detail: `Agent '${req.params.agentId}' not found` });
   }
 
-  const briefFile = path.join(agentDir, "brief.json");
+  const briefFile = resolveWithin(agentDir, "brief.json");
   let brief = null;
   if (fs.existsSync(briefFile)) {
     try {
@@ -227,21 +293,21 @@ app.get("/api/projects/:projectId/agents/:agentId", (req, res) => {
     brief,
     _file_mtime: fileMtime,
     has_instructions: brief ? !!brief.instructions : false,
-    has_evals: fs.existsSync(path.join(agentDir, "evals.csv")),
-    has_build_report: fs.existsSync(path.join(agentDir, "build-report.md")),
+    has_evals: fs.existsSync(resolveWithin(agentDir, "evals.csv")),
+    has_build_report: fs.existsSync(resolveWithin(agentDir, "build-report.md")),
   });
 });
 
 app.put("/api/projects/:projectId/agents/:agentId/state", (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
 
-  const agentDir = path.join(folder, "agents", req.params.agentId);
+  const agentDir = agentFolder(req.params.projectId, req.params.agentId);
   fs.mkdirSync(agentDir, { recursive: true });
 
-  const stateFile = path.join(agentDir, "brief.json");
+  const stateFile = resolveWithin(agentDir, "brief.json");
   let existing = {};
   if (fs.existsSync(stateFile)) {
     try {
@@ -258,13 +324,13 @@ app.put("/api/projects/:projectId/agents/:agentId/state", (req, res) => {
 });
 
 app.post("/api/projects/:projectId/agents/:agentId/scaffold-children", (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
 
-  const agentDir = path.join(folder, "agents", req.params.agentId);
-  const briefFile = path.join(agentDir, "brief.json");
+  const agentDir = agentFolder(req.params.projectId, req.params.agentId);
+  const briefFile = resolveWithin(agentDir, "brief.json");
   if (!fs.existsSync(briefFile)) {
     return res.status(404).json({ detail: `Agent '${req.params.agentId}' has no brief.json` });
   }
@@ -283,7 +349,7 @@ app.post("/api/projects/:projectId/agents/:agentId/scaffold-children", (req, res
   }
 
   const created = [];
-  const agentsDir = path.join(folder, "agents");
+  const agentsDir = resolveWithin(folder, "agents");
   fs.mkdirSync(agentsDir, { recursive: true });
 
   for (const child of children) {
@@ -297,12 +363,12 @@ app.post("/api/projects/:projectId/agents/:agentId/scaffold-children", (req, res
 
     const baseName = folderName;
     let counter = 1;
-    while (fs.existsSync(path.join(agentsDir, folderName))) {
+    while (fs.existsSync(resolveChildPath(agentsDir, folderName, "child agent folder name"))) {
       folderName = `${baseName}-${counter}`;
       counter++;
     }
 
-    const childDir = path.join(agentsDir, folderName);
+    const childDir = resolveChildPath(agentsDir, folderName, "child agent folder name");
     fs.mkdirSync(childDir, { recursive: true });
 
     const childBrief = {
@@ -331,7 +397,7 @@ app.post("/api/projects/:projectId/agents/:agentId/scaffold-children", (req, res
     };
 
     fs.writeFileSync(
-      path.join(childDir, "brief.json"),
+      resolveWithin(childDir, "brief.json"),
       JSON.stringify(childBrief, null, 2),
       "utf-8"
     );
@@ -348,10 +414,10 @@ app.post("/api/projects/:projectId/agents/:agentId/scaffold-children", (req, res
 });
 
 app.delete("/api/projects/:projectId/agents/:agentId", (req, res) => {
-  const projectId = safeSlug(req.params.projectId);
-  const agentId = safeSlug(req.params.agentId);
-  const agentDir = path.join(BUILD_GUIDES, projectId, "agents", agentId);
-  if (!assertWithin(BUILD_GUIDES, agentDir) || !fs.existsSync(agentDir) || !fs.statSync(agentDir).isDirectory()) {
+  const projectId = safePathSegment(req.params.projectId, "project ID");
+  const agentId = safePathSegment(req.params.agentId, "agent ID");
+  const agentDir = agentFolder(projectId, agentId);
+  if (!fs.existsSync(agentDir) || !fs.statSync(agentDir).isDirectory()) {
     return res.status(404).json({ detail: `Agent '${agentId}' not found` });
   }
   fs.rmSync(agentDir, { recursive: true, force: true });
@@ -361,7 +427,7 @@ app.delete("/api/projects/:projectId/agents/:agentId", (req, res) => {
 // --- Documents ---
 
 app.post("/api/projects/:projectId/upload", upload.single("file"), async (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
@@ -369,15 +435,15 @@ app.post("/api/projects/:projectId/upload", upload.single("file"), async (req, r
   if (!req.file) return res.status(400).json({ detail: "No file uploaded" });
 
   ensureDirs(folder);
-  const docsDir = path.join(folder, "docs");
+  const docsDir = docsFolder(req.params.projectId);
 
   const originalName = req.file.originalname || "upload";
-  const ext = path.extname(originalName).toLowerCase();
+  const ext = safeFileExtension(originalName);
   const safeBase = path.basename(originalName, path.extname(originalName))
     .toLowerCase()
     .replace(/[^\w-]/g, "_");
   const rawName = `${safeBase}${ext}`;
-  const rawPath = path.join(docsDir, rawName);
+  const rawPath = resolveChildPath(docsDir, rawName, "upload name");
 
   // Move uploaded temp file to docs/
   fs.renameSync(req.file.path, rawPath);
@@ -400,9 +466,10 @@ app.post("/api/projects/:projectId/upload", upload.single("file"), async (req, r
     }
   }
 
-  const briefOutdated = fs.existsSync(path.join(folder, "doc-manifest.json"));
-  const stat = fs.existsSync(path.join(docsDir, finalName))
-    ? fs.statSync(path.join(docsDir, finalName))
+  const briefOutdated = fs.existsSync(resolveWithin(folder, "doc-manifest.json"));
+  const finalPath = resolveChildPath(docsDir, finalName, "converted document name");
+  const stat = fs.existsSync(finalPath)
+    ? fs.statSync(finalPath)
     : null;
 
   res.json({
@@ -416,7 +483,7 @@ app.post("/api/projects/:projectId/upload", upload.single("file"), async (req, r
 });
 
 app.post("/api/projects/:projectId/paste", (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
@@ -428,14 +495,14 @@ app.post("/api/projects/:projectId/paste", (req, res) => {
   if (!text) return res.status(400).json({ detail: "No text provided" });
 
   const safeBase = title.toLowerCase().replace(/ /g, "-").replace(/[^\w-]/g, "_");
-  const docsDir = path.join(folder, "docs");
+  const docsDir = docsFolder(req.params.projectId);
 
   let mdName = `${safeBase}.md`;
-  let mdPath = path.join(docsDir, mdName);
+  let mdPath = resolveChildPath(docsDir, mdName, "document name");
   let counter = 1;
   while (fs.existsSync(mdPath)) {
     mdName = `${safeBase}-${counter}.md`;
-    mdPath = path.join(docsDir, mdName);
+    mdPath = resolveChildPath(docsDir, mdName, "document name");
     counter++;
   }
 
@@ -459,40 +526,30 @@ app.get("/api/projects/:projectId/doc-status", (req, res) => {
 });
 
 app.get("/api/projects/:projectId/docs/:filename/raw", (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
 
-  const safe = req.params.filename.replace(/[^\w\-.]/g, "_");
-  let target = path.join(folder, "docs", safe);
-  if (!fs.existsSync(target)) target = path.join(folder, safe);
+  const safe = safePathSegment(req.params.filename, "document name");
+  let target = resolveChildPath(docsFolder(req.params.projectId), safe, "document name");
+  if (!fs.existsSync(target)) target = resolveChildPath(folder, safe, "document name");
   if (!fs.existsSync(target)) {
     return res.status(404).json({ detail: `File '${safe}' not found` });
-  }
-
-  // Path traversal defense
-  if (!path.resolve(target).startsWith(path.resolve(folder))) {
-    return res.status(400).json({ detail: "Invalid file path" });
   }
 
   res.sendFile(path.resolve(target));
 });
 
 app.delete("/api/projects/:projectId/docs/:filename", (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
 
-  const filename = req.params.filename;
-  const docsDir = path.join(folder, "docs");
-  const target = path.join(docsDir, filename);
-
-  // Path traversal check
-  if (!path.resolve(target).startsWith(path.resolve(docsDir))) {
-    return res.status(400).json({ detail: "Invalid file path" });
-  }
+  const filename = safePathSegment(req.params.filename, "document name");
+  const docsDir = docsFolder(req.params.projectId);
+  const target = resolveChildPath(docsDir, filename, "document name");
 
   if (!fs.existsSync(target)) {
     return res.status(404).json({ detail: `File '${filename}' not found in docs/` });
@@ -503,19 +560,13 @@ app.delete("/api/projects/:projectId/docs/:filename", (req, res) => {
 });
 
 app.get("/api/projects/:projectId/docs/:filename/content", async (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
 
-  const filename = req.params.filename;
-  const docsDir = path.join(folder, "docs");
-  const target = path.join(docsDir, filename);
-
-  // Path traversal check
-  if (!path.resolve(target).startsWith(path.resolve(docsDir))) {
-    return res.status(400).json({ detail: "Invalid file path" });
-  }
+  const filename = safePathSegment(req.params.filename, "document name");
+  const target = documentPath(req.params.projectId, filename);
 
   if (!fs.existsSync(target)) {
     return res.status(404).json({ detail: `File '${filename}' not found` });
@@ -530,7 +581,7 @@ app.get("/api/projects/:projectId/docs/:filename/content", async (req, res) => {
 // ---------------------------------------------------------------------------
 
 app.post("/api/projects/:projectId/pull-m365", async (req, res) => {
-  const folder = path.join(BUILD_GUIDES, req.params.projectId);
+  const folder = projectFolder(req.params.projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return res.status(404).json({ detail: `Project '${req.params.projectId}' not found` });
   }
@@ -623,10 +674,10 @@ app.post("/api/projects/:projectId/pull-m365", async (req, res) => {
     // Dedup pass + assemble file
     const dedup = deduplicateDocuments(results);
     ensureDirs(folder);
-    const docsDir = path.join(folder, "docs");
+    const docsDir = docsFolder(req.params.projectId);
     const safeCustomer = customer.toLowerCase().replace(/[^\w-]/g, "_");
     const filename = `workiq-context-${safeCustomer}.md`;
-    const filePath = path.join(docsDir, filename);
+    const filePath = resolveChildPath(docsDir, filename, "context document name");
     const content = assembleContextFile(customer, results, timeRange, dedup);
 
     try {
@@ -697,11 +748,15 @@ app.get("/{*splat}", (req, res) => {
   }
 
   // Try serving a static file from dist/
-  const staticFile = path.join(DIST_DIR, req.path);
+  const staticParts = req.path
+    .replace(/^\/+/, "")
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => safePathSegment(segment, "static path segment"));
+  const staticFile = resolveWithin(DIST_DIR, ...staticParts);
   if (
     fs.existsSync(staticFile) &&
-    fs.statSync(staticFile).isFile() &&
-    path.resolve(staticFile).startsWith(path.resolve(DIST_DIR))
+    fs.statSync(staticFile).isFile()
   ) {
     return res.sendFile(staticFile);
   }
@@ -723,12 +778,15 @@ app.get("/{*splat}", (req, res) => {
 // ---------------------------------------------------------------------------
 
 app.use((err, req, res, next) => {
+  if (err.code === "INVALID_PATH") {
+    return res.status(400).json({ detail: err.message });
+  }
   // Multer file size error
   if (err.code === "LIMIT_FILE_SIZE") {
     return res.status(413).json({ detail: "File too large (max 50 MB)" });
   }
   console.error("[server]", err.message || err);
-  res.status(500).json({ detail: err.message || "Internal server error" });
+  res.status(500).json({ detail: "Internal server error" });
 });
 
 // ---------------------------------------------------------------------------

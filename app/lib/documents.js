@@ -13,6 +13,30 @@ const path = require("path");
 // Lazy-load heavy modules only when needed
 let _mammoth, _TurndownService, _XLSX;
 
+function resolveDocumentPath(base, filename) {
+  const resolvedBase = path.resolve(base);
+  const physicalBase = fs.existsSync(resolvedBase)
+    ? fs.realpathSync.native(resolvedBase)
+    : resolvedBase;
+  const target = path.resolve(physicalBase, filename);
+  let existing = target;
+  while (!fs.existsSync(existing) && existing !== path.dirname(existing)) {
+    existing = path.dirname(existing);
+  }
+  const physicalTarget = fs.existsSync(existing)
+    ? path.resolve(fs.realpathSync.native(existing), path.relative(existing, target))
+    : target;
+  const relative = path.relative(physicalBase, physicalTarget);
+  if (
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    throw new Error("Document path escapes its allowed directory");
+  }
+  return physicalTarget;
+}
+
 function getMammoth() {
   if (!_mammoth) _mammoth = require("mammoth");
   return _mammoth;
@@ -115,6 +139,10 @@ const NEEDS_CONVERSION = new Set([".docx", ".pptx", ".xlsx", ".xls"]);
 async function convertDocument(filePath, docsDir) {
   const ext = path.extname(filePath).toLowerCase();
   const baseName = path.basename(filePath, path.extname(filePath));
+  const ownedSource = resolveDocumentPath(docsDir, path.basename(filePath));
+  if (path.resolve(filePath) !== ownedSource) {
+    return { convertedName: null, error: "Document is outside the project docs directory" };
+  }
 
   if (!NEEDS_CONVERSION.has(ext)) {
     return { convertedName: null, error: null };
@@ -136,7 +164,7 @@ async function convertDocument(filePath, docsDir) {
       const csv = excelToCsv(filePath);
       if (csv && csv.trim()) {
         const outName = `${baseName}.csv`;
-        fs.writeFileSync(path.join(docsDir, outName), csv, "utf-8");
+        fs.writeFileSync(resolveDocumentPath(docsDir, outName), csv, "utf-8");
         // Delete original binary
         fs.unlinkSync(filePath);
         return { convertedName: outName, error: null };
@@ -148,7 +176,7 @@ async function convertDocument(filePath, docsDir) {
       const md = await docxToMarkdown(filePath);
       if (md && md.trim()) {
         const outName = `${baseName}.md`;
-        fs.writeFileSync(path.join(docsDir, outName), md, "utf-8");
+        fs.writeFileSync(resolveDocumentPath(docsDir, outName), md, "utf-8");
         // Delete original binary
         fs.unlinkSync(filePath);
         return { convertedName: outName, error: null };

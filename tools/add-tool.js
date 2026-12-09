@@ -118,37 +118,38 @@ function createActionYaml(workspacePath, actionDef) {
     const fileName = `${safeName}.mcs.yml`;
     const filePath = path.join(actionsDir, fileName);
 
+    const yamlString = (value) => JSON.stringify(String(value ?? ""));
     let yaml;
     if (actionDef.kind === 'mcp') {
         yaml = `# Name: ${actionDef.displayName}
 kind: TaskDialog
-modelDisplayName: ${actionDef.displayName}
-modelDescription: "${(actionDef.description || '').replace(/"/g, '\\"')}"
+modelDisplayName: ${yamlString(actionDef.displayName)}
+modelDescription: ${yamlString(actionDef.description)}
 action:
   kind: InvokeExternalAgentTaskAction
-  connectionReference: ${actionDef.connectionRef}
+  connectionReference: ${yamlString(actionDef.connectionRef)}
   connectionProperties:
     mode: Invoker
 
   operationDetails:
     kind: ModelContextProtocolMetadata
-    operationId: ${actionDef.operationId}
+    operationId: ${yamlString(actionDef.operationId)}
 `;
     } else {
         yaml = `# Name: ${actionDef.displayName}
 kind: TaskDialog
-modelDisplayName: ${actionDef.displayName}
-modelDescription: "${(actionDef.description || '').replace(/"/g, '\\"')}"
+modelDisplayName: ${yamlString(actionDef.displayName)}
+modelDescription: ${yamlString(actionDef.description)}
 outputs:
   - propertyName: value
 
 action:
   kind: InvokeConnectorTaskAction
-  connectionReference: ${actionDef.connectionRef}
+  connectionReference: ${yamlString(actionDef.connectionRef)}
   connectionProperties:
     mode: Invoker
 
-  operationId: ${actionDef.operationId}
+  operationId: ${yamlString(actionDef.operationId)}
 
 outputMode: All
 `;

@@ -66,6 +66,26 @@ function resolveClaude() {
 
 const CLAUDE = resolveClaude();
 
+function isAllowedLocalOrigin(origin) {
+  if (!origin) return false;
+  try {
+    const url = new URL(origin);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function boundedTerminalText(value) {
+  if (typeof value !== "string" || value.length > 64 * 1024 || value.includes("\0")) {
+    throw new Error("Invalid terminal input");
+  }
+  return value;
+}
+
 // Strip ANSI escape sequences for clean text analysis
 function stripAnsi(str) {
   return str.replace(
@@ -88,7 +108,6 @@ function attachTerminal(wss, baseDir) {
     let ptyProc = null;
     let initialized = false;
     let ready = false;
-    let inShell = false;
     let pending = null;
     let pendingWrite = null;
     let lastCols = 120;
@@ -122,7 +141,7 @@ function attachTerminal(wss, baseDir) {
         // Detect Claude Code readiness: only the ❯ prompt character (U+276F).
         // Do NOT check for "/help" — it appears in the startup banner BEFORE
         // the input handler is initialized, causing premature command submission.
-        if (!inShell && !ready) {
+        if (!ready) {
           const clean = stripAnsi(data);
           if (clean.includes("\u276f")) {
             ready = true;
@@ -147,7 +166,7 @@ function attachTerminal(wss, baseDir) {
           ws.send(
             `\r\n\x1b[90m[Claude Code exited ${exitCode}]\x1b[0m\r\n`
           );
-          spawnShell(lastCols, lastRows);
+          ws.close(1011, "Agent process exited");
         }
       });
 
@@ -159,56 +178,6 @@ function attachTerminal(wss, baseDir) {
           flush();
         }
       }, 10000);
-    }
-
-    function spawnShell(cols, rows) {
-      let shellExe, shellArgs;
-      if (os.platform() === "win32") {
-        const pwshPath = path.join(
-          process.env.ProgramFiles || "C:\\Program Files",
-          "PowerShell",
-          "7",
-          "pwsh.exe"
-        );
-        shellExe = fs.existsSync(pwshPath) ? pwshPath : "powershell.exe";
-        shellArgs = ["-NoLogo"];
-      } else {
-        shellExe = process.env.SHELL || "/bin/bash";
-        shellArgs = [];
-      }
-
-      try {
-        ptyProc = pty.spawn(shellExe, shellArgs, {
-          name: "xterm-256color",
-          cols,
-          rows,
-          cwd: baseDir,
-          env: {
-            ...process.env,
-            TERM: "xterm-256color",
-            COLORTERM: "truecolor",
-          },
-        });
-      } catch (err) {
-        ws.send(
-          `\r\n\x1b[31mFailed to start shell: ${err.message}\x1b[0m\r\n`
-        );
-        return;
-      }
-
-      inShell = true;
-      ready = true;
-
-      ptyProc.onData((data) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(data);
-      });
-
-      ptyProc.onExit(() => {
-        ptyProc = null;
-        inShell = false;
-        initialized = false;
-        ready = false;
-      });
     }
 
     function flush() {
@@ -244,23 +213,23 @@ function attachTerminal(wss, baseDir) {
           }
 
           if (m.type === "write" && m.text) {
+            const text = boundedTerminalText(m.text);
             if (ptyProc && ready) {
-              ptyProc.write(m.text);
+              ptyProc.write(text);
             } else if (ptyProc) {
-              pendingWrite = m.text;
+              pendingWrite = text;
             }
             return;
           }
 
           if (m.type === "command" && m.text) {
-            if (inShell && ptyProc) {
-              ptyProc.write(m.text + "\r");
-            } else if (ptyProc && ready) {
-              submit(m.text);
+            const text = boundedTerminalText(m.text);
+            if (ptyProc && ready) {
+              submit(text);
             } else if (ptyProc) {
-              pending = m.text;
+              pending = text;
             } else {
-              pending = m.text;
+              pending = text;
               initialized = true;
               spawn(m.cols || 120, m.rows || 30);
             }
@@ -274,13 +243,23 @@ function attachTerminal(wss, baseDir) {
             spawn(lastCols, lastRows);
             return;
           }
-        } catch {
+        } catch (err) {
+          if (err.message === "Invalid terminal input") {
+            ws.close(1008, "Invalid terminal input");
+            return;
+          }
           /* not JSON, fall through */
         }
       }
 
       // Raw keystrokes from xterm.js
-      if (ptyProc) ptyProc.write(msg);
+      if (ptyProc) {
+        try {
+          ptyProc.write(boundedTerminalText(msg));
+        } catch {
+          ws.close(1008, "Invalid terminal input");
+        }
+      }
     });
 
     ws.on("close", () => {
@@ -294,4 +273,9 @@ function attachTerminal(wss, baseDir) {
   });
 }
 
-module.exports = { attachTerminal, resolveClaude };
+module.exports = {
+  attachTerminal,
+  resolveClaude,
+  isAllowedLocalOrigin,
+  boundedTerminalText,
+};

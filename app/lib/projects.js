@@ -41,8 +41,67 @@ const NATIVE_READABLE = new Set([
 // Helpers
 // ---------------------------------------------------------------------------
 
+function invalidPath(message) {
+  const error = new Error(message);
+  error.code = "INVALID_PATH";
+  return error;
+}
+
+function safePathSegment(value, label = "path segment") {
+  if (typeof value !== "string") {
+    throw invalidPath(`${label} must be a string`);
+  }
+  const segment = value.trim();
+  if (
+    segment.length === 0 ||
+    segment === "." ||
+    segment === ".." ||
+    segment.includes("\0") ||
+    segment.includes("/") ||
+    segment.includes("\\")
+  ) {
+    throw invalidPath(`Invalid ${label}`);
+  }
+  return segment;
+}
+
+function resolveWithin(base, ...segments) {
+  const resolvedBase = path.resolve(base);
+  const physicalBase = fs.existsSync(resolvedBase)
+    ? fs.realpathSync.native(resolvedBase)
+    : resolvedBase;
+  const target = path.resolve(physicalBase, ...segments);
+  let existing = target;
+  while (!fs.existsSync(existing) && existing !== path.dirname(existing)) {
+    existing = path.dirname(existing);
+  }
+  const physicalTarget = fs.existsSync(existing)
+    ? path.resolve(fs.realpathSync.native(existing), path.relative(existing, target))
+    : target;
+  const relative = path.relative(physicalBase, physicalTarget);
+  if (
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    throw invalidPath("Path escapes its allowed directory");
+  }
+  return physicalTarget;
+}
+
+function resolveProjectPath(buildGuidesDir, projectId) {
+  return resolveWithin(
+    buildGuidesDir,
+    safePathSegment(projectId, "project ID")
+  );
+}
+
+function resolveChildPath(base, segment, label) {
+  return resolveWithin(base, safePathSegment(segment, label));
+}
+
 function ensureDirs(folder) {
-  const docsDir = path.join(folder, "docs");
+  const docsDir = resolveWithin(folder, "docs");
   if (!fs.existsSync(docsDir)) fs.mkdirSync(docsDir, { recursive: true });
 }
 
@@ -54,7 +113,7 @@ function fileSha256(fp) {
 }
 
 function loadManifest(folder) {
-  const manifestPath = path.join(folder, "doc-manifest.json");
+  const manifestPath = resolveWithin(folder, "doc-manifest.json");
   if (fs.existsSync(manifestPath)) {
     try {
       const raw = fs.readFileSync(manifestPath, "utf-8").replace(/^\uFEFF/, "");
@@ -134,10 +193,10 @@ function scanAgents(folder) {
 
   const entries = fs.readdirSync(agentsDir).sort();
   for (const name of entries) {
-    const agentDir = path.join(agentsDir, name);
+    const agentDir = resolveChildPath(agentsDir, name, "agent folder name");
     if (!fs.statSync(agentDir).isDirectory() || name.startsWith(".")) continue;
 
-    const briefFile = path.join(agentDir, "brief.json");
+    const briefFile = resolveWithin(agentDir, "brief.json");
     let brief = null;
     if (fs.existsSync(briefFile)) {
       try {
@@ -231,8 +290,8 @@ function scanAgents(folder) {
       description: agentDesc,
       has_brief: brief !== null,
       has_instructions: brief ? !!brief.instructions : false,
-      has_evals: fs.existsSync(path.join(agentDir, "evals.csv")),
-      has_build_report: fs.existsSync(path.join(agentDir, "build-report.md")),
+      has_evals: fs.existsSync(resolveWithin(agentDir, "evals.csv")),
+      has_build_report: fs.existsSync(resolveWithin(agentDir, "build-report.md")),
       readiness: brief ? calcReadiness(brief) : 0,
       build_ready: brief ? isBuildReady(brief) : false,
       eval_pass_rate: evalPassRate,
@@ -262,10 +321,10 @@ function listProjects(buildGuidesDir) {
     if (SKIP_FOLDERS.has(name) || name.startsWith(".")) continue;
 
     const hasContent =
-      fs.existsSync(path.join(itemPath, "docs")) ||
-      fs.existsSync(path.join(itemPath, "agents")) ||
+      fs.existsSync(resolveWithin(itemPath, "docs")) ||
+      fs.existsSync(resolveWithin(itemPath, "agents")) ||
       fs.readdirSync(itemPath).some((f) => f.endsWith(".md")) ||
-      fs.existsSync(path.join(itemPath, "session-state.json"));
+      fs.existsSync(resolveWithin(itemPath, "session-state.json"));
 
     if (!hasContent) continue;
 
@@ -277,11 +336,11 @@ function listProjects(buildGuidesDir) {
     for (const a of agents) delete a._brief;
 
     // Lightweight doc count
-    const docsDir = path.join(itemPath, "docs");
+    const docsDir = resolveWithin(itemPath, "docs");
     let docCount = 0;
     if (fs.existsSync(docsDir)) {
       for (const f of fs.readdirSync(docsDir)) {
-        const fp = path.join(docsDir, f);
+        const fp = resolveChildPath(docsDir, f, "document name");
         if (fs.statSync(fp).isFile() && DOC_EXTENSIONS.has(path.extname(f).toLowerCase())) {
           docCount++;
         }
@@ -312,7 +371,7 @@ function listProjects(buildGuidesDir) {
 // ---------------------------------------------------------------------------
 
 function getProject(buildGuidesDir, projectId) {
-  const folder = path.join(buildGuidesDir, projectId);
+  const folder = resolveProjectPath(buildGuidesDir, projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return null;
   }
@@ -341,7 +400,7 @@ function getProject(buildGuidesDir, projectId) {
 // ---------------------------------------------------------------------------
 
 function getDocStatus(buildGuidesDir, projectId) {
-  const folder = path.join(buildGuidesDir, projectId);
+  const folder = resolveProjectPath(buildGuidesDir, projectId);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
     return null;
   }
@@ -363,7 +422,7 @@ function getDocStatus(buildGuidesDir, projectId) {
     manifestEntries[entry.filename] = entry;
   }
 
-  const docsDir = path.join(folder, "docs");
+  const docsDir = resolveWithin(folder, "docs");
   const newDocs = [];
   const changedDocs = [];
   const currentFilenames = new Set();
@@ -371,7 +430,7 @@ function getDocStatus(buildGuidesDir, projectId) {
   if (fs.existsSync(docsDir)) {
     const files = fs.readdirSync(docsDir).sort();
     for (const name of files) {
-      const fp = path.join(docsDir, name);
+      const fp = resolveChildPath(docsDir, name, "document name");
       if (!fs.statSync(fp).isFile()) continue;
       if (!DOC_EXTENSIONS.has(path.extname(name).toLowerCase())) continue;
 
@@ -414,6 +473,11 @@ module.exports = {
   listProjects,
   getProject,
   getDocStatus,
+  safePathSegment,
+  resolveWithin,
+  resolveProjectPath,
+  resolveChildPath,
+  invalidPath,
   migrateBrief,
   humanizeName,
   calcReadiness,
