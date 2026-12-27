@@ -6,7 +6,7 @@
  * consolidated markdown file with a document version map for deduplication.
  */
 
-const { spawn, execSync } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const { getToken } = require("../../tools/lib/http");
@@ -16,16 +16,79 @@ const { downloadFile, GRAPH_BASE } = require("../../tools/lib/graph-sharepoint")
 // Availability check
 // ───────────────────────────────────────────────────────────────────────────
 
+function resolveWorkIQCommand() {
+  if (process.platform !== "win32") {
+    return { command: "workiq", prefix: [] };
+  }
+
+  const moduleRoots = new Set();
+  const addRoot = (root) => {
+    if (!root || !path.isAbsolute(root)) return;
+    const normalized = path.resolve(root);
+    moduleRoots.add(normalized);
+    moduleRoots.add(path.join(normalized, "node_modules"));
+  };
+
+  if (process.env.APPDATA) {
+    addRoot(path.join(process.env.APPDATA, "npm"));
+  }
+  addRoot(process.env.NPM_CONFIG_PREFIX || process.env.npm_config_prefix);
+  addRoot(process.env.NVM_SYMLINK);
+  addRoot(path.dirname(process.execPath));
+  for (const entry of (process.env.PATH || "").split(path.delimiter)) {
+    if (entry) {
+      addRoot(entry);
+      addRoot(path.dirname(entry));
+    }
+  }
+
+  for (const root of moduleRoots) {
+    const packagePath = path.join(root, "workiq", "package.json");
+    try {
+      const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf-8"));
+      const configuredBin = typeof packageJson.bin === "string"
+        ? packageJson.bin
+        : packageJson.bin?.workiq;
+      if (configuredBin) {
+        const packageDir = path.dirname(packagePath);
+        const cliPath = path.resolve(packageDir, configuredBin);
+        const relative = path.relative(packageDir, cliPath);
+        if (
+          relative !== ".." &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative) &&
+          fs.existsSync(cliPath)
+        ) {
+          return { command: process.execPath, prefix: [cliPath] };
+        }
+      }
+    } catch {
+      // Try the next global module root.
+    }
+  }
+
+  return null;
+}
+
+const WORKIQ_COMMAND = resolveWorkIQCommand();
+
 /**
  * Returns true if the `workiq` CLI is installed and responds to --version.
  */
 async function isWorkIQAvailable() {
+  if (!WORKIQ_COMMAND) return false;
   try {
-    const bin = process.platform === "win32"
-      ? path.join(process.env.APPDATA || "", "npm", "workiq.cmd")
-      : "workiq";
-    execSync(`"${bin}" --version`, { stdio: "ignore", timeout: 5000, shell: true });
-    return true;
+    const result = spawnSync(
+      WORKIQ_COMMAND.command,
+      [...WORKIQ_COMMAND.prefix, "--version"],
+      {
+        shell: false,
+        stdio: "ignore",
+        timeout: 5000,
+        windowsHide: true,
+      }
+    );
+    return result.status === 0;
   } catch {
     return false;
   }
@@ -174,13 +237,14 @@ function runWorkIQQuery(question, timeoutMs = 120_000, signal) {
     let stderr = "";
     let killed = false;
 
-    // On Windows, `.cmd` files require shell or `cmd /c` to execute.
-    // Using `cmd /c workiq` with question as a separate array element keeps
-    // the question out of shell parsing (no injection risk).
-    const args = process.platform === "win32"
-      ? ["/c", "workiq", "ask", "-q", question]
-      : ["ask", "-q", question];
-    const cmd = process.platform === "win32" ? "cmd" : "workiq";
+    if (!WORKIQ_COMMAND) {
+      resolve({
+        content: "",
+        error: "WorkIQ CLI is not installed in the current Node.js global prefix.",
+      });
+      return;
+    }
+    const args = [...WORKIQ_COMMAND.prefix, "ask", "-q", question];
 
     // Check if already aborted before spawning
     if (signal?.aborted) {
@@ -188,7 +252,7 @@ function runWorkIQQuery(question, timeoutMs = 120_000, signal) {
       return;
     }
 
-    const child = spawn(cmd, args, {
+    const child = spawn(WORKIQ_COMMAND.command, args, {
       shell: false,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -565,13 +629,23 @@ function escapeOData(str) {
 
 /** Sanitize a remote filename — strip path separators and ".." segments. */
 function sanitizeFilename(name) {
-  return path.basename(name).replace(/\.\./g, "_");
+  const base = String(name)
+    .split(/[\\/]/)
+    .pop()
+    ?.trim();
+  const sanitized = (base || "download")
+    .replace(/\.\./g, "_")
+    .replace(/[<>:"|?*\u0000-\u001f]/g, "_");
+  if (sanitized === "." || sanitized === "..") return "download";
+  return sanitized.slice(0, 255);
 }
 
 /** Escape text for safe inclusion in a Markdown table cell. */
 function escapeMd(str) {
   if (!str) return "";
-  return String(str).replace(/\|/g, "\\|").replace(/\n/g, " ");
+  return String(str)
+    .replace(/([\\|])/g, "\\$1")
+    .replace(/\r?\n/g, " ");
 }
 
 /**
@@ -991,7 +1065,7 @@ async function downloadAndConvertFiles(urls, docsDir, customer, aliases, onProgr
     onProgress({ type: "download-progress", index, total: totalItems, name: safeName, status: "downloading" });
 
     try {
-      const tempPath = path.join(docsDir, safeName);
+      const tempPath = path.resolve(docsDir, safeName);
       await downloadFile(msToken, item.id, tempPath, item.driveId);
       downloadedItemIds.add(item.id);
       let convertedName = null, convErr = null;
@@ -1063,7 +1137,7 @@ async function downloadAndConvertFiles(urls, docsDir, customer, aliases, onProgr
     }
 
     // Download
-    const tempPath = path.join(docsDir, safeName2);
+    const tempPath = path.resolve(docsDir, safeName2);
     onProgress({ type: "download-progress", index, total: totalItems, name: safeName2, status: "downloading" });
 
     try {

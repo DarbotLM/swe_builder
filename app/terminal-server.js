@@ -62,8 +62,33 @@ function resolveClaude() {
 
 const CLAUDE = resolveClaude();
 
+function isAllowedLocalOrigin(origin) {
+  if (!origin) return false;
+  try {
+    const url = new URL(origin);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function boundedTerminalText(value) {
+  if (typeof value !== "string" || value.length > 64 * 1024 || value.includes("\0")) {
+    throw new Error("Invalid terminal input");
+  }
+  return value;
+}
+
 // Create server with error handling for port conflicts
-const wss = new WebSocket.Server({ host: "127.0.0.1", port: PORT });
+const wss = new WebSocket.Server({
+  host: "127.0.0.1",
+  port: PORT,
+  maxPayload: 64 * 1024,
+  verifyClient: ({ origin }) => isAllowedLocalOrigin(origin),
+});
 
 wss.on("error", (err) => {
   if (err.code === "EADDRINUSE") {
@@ -84,7 +109,6 @@ wss.on("connection", (ws) => {
   let ptyProc = null;
   let initialized = false;
   let ready = false;
-  let inShell = false; // true when running a plain shell (post-exit)
   let pending = null; // queued command waiting for Claude to be ready
   let lastCols = 120;
   let lastRows = 30;
@@ -116,7 +140,7 @@ wss.on("connection", (ws) => {
 
       // Detect Claude's input prompt to know when it's ready.
       // Check every chunk (not just the first) so we re-detect after each response.
-      if (!inShell && (data.includes("\u276f") || data.includes("/help"))) {
+      if (data.includes("\u276f") || data.includes("/help")) {
         ready = true;
         flush();
       }
@@ -128,8 +152,7 @@ wss.on("connection", (ws) => {
 
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(`\r\n\x1b[90m[Claude Code exited ${exitCode}]\x1b[0m\r\n`);
-        // Drop into a shell so the user can keep typing
-        spawnShell(lastCols, lastRows);
+        ws.close(1011, "Agent process exited");
       }
     });
 
@@ -137,50 +160,6 @@ wss.on("connection", (ws) => {
     setTimeout(() => {
       if (!ready) { ready = true; flush(); }
     }, 15000);
-  }
-
-  function spawnShell(cols, rows) {
-    let shellExe, shellArgs;
-    if (os.platform() === "win32") {
-      // Prefer PowerShell 7 (pwsh) over Windows PowerShell 5.1 (powershell)
-      const pwshPath = path.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
-      shellExe = fs.existsSync(pwshPath) ? pwshPath : "powershell.exe";
-      shellArgs = ["-NoLogo"];
-    } else {
-      shellExe = process.env.SHELL || "/bin/bash";
-      shellArgs = [];
-    }
-
-    try {
-      ptyProc = pty.spawn(shellExe, shellArgs, {
-        name: "xterm-256color",
-        cols,
-        rows,
-        cwd: BASE_DIR,
-        env: {
-          ...process.env,
-          TERM: "xterm-256color",
-          COLORTERM: "truecolor",
-        },
-      });
-    } catch (err) {
-      ws.send(`\r\n\x1b[31mFailed to start shell: ${err.message}\x1b[0m\r\n`);
-      return;
-    }
-
-    inShell = true;
-    ready = true;
-
-    ptyProc.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(data);
-    });
-
-    ptyProc.onExit(() => {
-      ptyProc = null;
-      inShell = false;
-      initialized = false;
-      ready = false;
-    });
   }
 
   function flush() {
@@ -215,15 +194,13 @@ wss.on("connection", (ws) => {
 
         // Command — type into Claude and press Enter
         if (m.type === "command" && m.text) {
-          if (inShell && ptyProc) {
-            // Plain shell — write text + Enter directly
-            ptyProc.write(m.text + "\r");
-          } else if (ptyProc && ready) {
-            submit(m.text);
+          const text = boundedTerminalText(m.text);
+          if (ptyProc && ready) {
+            submit(text);
           } else if (ptyProc) {
-            pending = m.text;           // Claude starting, queue it
+            pending = text;           // Claude starting, queue it
           } else {
-            pending = m.text;           // Nothing running, start + queue
+            pending = text;           // Nothing running, start + queue
             initialized = true;
             spawn(m.cols || 120, m.rows || 30);
           }
@@ -238,11 +215,23 @@ wss.on("connection", (ws) => {
           spawn(lastCols, lastRows);
           return;
         }
-      } catch { /* not JSON, fall through */ }
+      } catch (err) {
+        if (err.message === "Invalid terminal input") {
+          ws.close(1008, "Invalid terminal input");
+          return;
+        }
+        /* not JSON, fall through */
+      }
     }
 
     // Raw keystrokes from xterm.js
-    if (ptyProc) ptyProc.write(msg);
+    if (ptyProc) {
+      try {
+        ptyProc.write(boundedTerminalText(msg));
+      } catch {
+        ws.close(1008, "Invalid terminal input");
+      }
+    }
   });
 
   ws.on("close", () => {

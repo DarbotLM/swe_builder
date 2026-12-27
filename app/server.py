@@ -25,7 +25,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
@@ -37,6 +37,46 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 BASE_DIR = SCRIPT_DIR.parent
 BUILD_GUIDES = BASE_DIR / "Build-Guides"
 DIST_DIR = SCRIPT_DIR / "dist"
+
+
+def _invalid_path(message: str):
+    return HTTPException(400, message)
+
+
+def _safe_segment(value: str, label: str = "path segment") -> str:
+    """Reject any input that can change the resolved filesystem segment."""
+    segment = value.strip() if isinstance(value, str) else ""
+    if (
+        not segment
+        or segment in {".", ".."}
+        or "\x00" in segment
+        or "/" in segment
+        or "\\" in segment
+    ):
+        raise _invalid_path(f"Invalid {label}")
+    return segment
+
+
+def _resolve_under(base: Path, *segments: str) -> Path:
+    resolved_base = base.resolve()
+    target = resolved_base.joinpath(*segments).resolve()
+    try:
+        target.relative_to(resolved_base)
+    except ValueError as exc:
+        raise _invalid_path("Path escapes its allowed directory") from exc
+    return target
+
+
+def _project_dir(project_id: str) -> Path:
+    return _resolve_under(
+        BUILD_GUIDES,
+        _safe_segment(project_id, "project ID"),
+    )
+
+
+def _project_child(project_id: str, *segments: str) -> Path:
+    return _resolve_under(_project_dir(project_id), *segments)
+
 
 # ---------------------------------------------------------------------------
 # Import shared utilities
@@ -52,12 +92,35 @@ from lib.readiness_calc import (
 app = FastAPI(title="MCS Agent Builder", version="3.0")
 # CORS: restricted to localhost origins (server binds to 127.0.0.1).
 _port = int(os.environ.get("PORT", 8000))
+_allowed_browser_origins = {
+    f"http://localhost:{_port}",
+    f"http://127.0.0.1:{_port}",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+}
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[f"http://localhost:{_port}", f"http://127.0.0.1:{_port}"],
+    allow_origins=sorted(_allowed_browser_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def enforce_trusted_browser_origin(request: Request, call_next):
+    """Reject cross-origin state changes before FastAPI reads the request body."""
+    origin = request.headers.get("origin")
+    if (
+        request.method not in {"GET", "HEAD", "OPTIONS"}
+        and origin
+        and origin not in _allowed_browser_origins
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Untrusted browser origin"},
+        )
+    return await call_next(request)
+
 
 # ---------------------------------------------------------------------------
 # Helpers — folder structure: docs/ + agents/{name}/
@@ -65,7 +128,7 @@ app.add_middleware(
 
 def _ensure_dirs(folder: Path):
     """Ensure docs/ subfolder exists."""
-    (folder / "docs").mkdir(exist_ok=True)
+    _resolve_under(folder, "docs").mkdir(exist_ok=True)
 
 
 def _file_sha256(fp: Path) -> str:
@@ -434,7 +497,7 @@ def _list_projects() -> list[dict]:
 
 def _get_project(project_id: str) -> dict:
     """Get full project data."""
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
@@ -544,7 +607,11 @@ async def create_project(request: Request):
 @app.get("/api/projects/{project_id}/agents/{agent_id}")
 async def get_agent(project_id: str, agent_id: str):
     """Get agent brief state."""
-    agent_dir = BUILD_GUIDES / project_id / "agents" / agent_id
+    agent_dir = _project_child(
+        project_id,
+        "agents",
+        _safe_segment(agent_id, "agent ID"),
+    )
     if not agent_dir.is_dir():
         raise HTTPException(404, f"Agent '{agent_id}' not found")
     brief_file = agent_dir / "brief.json"
@@ -585,11 +652,15 @@ async def get_agent(project_id: str, agent_id: str):
 @app.put("/api/projects/{project_id}/agents/{agent_id}/state")
 async def save_agent_state(project_id: str, agent_id: str, request: Request):
     """Save agent brief state to agents/{agent_id}/brief.json. Simple file write."""
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
-    agent_dir = folder / "agents" / agent_id
+    agent_dir = _project_child(
+        project_id,
+        "agents",
+        _safe_segment(agent_id, "agent ID"),
+    )
     agent_dir.mkdir(parents=True, exist_ok=True)
 
     body = await request.json()
@@ -621,11 +692,15 @@ async def scaffold_children(project_id: str, agent_id: str):
     3. Set agentFolderId on the child entry in the parent's brief
     Returns list of created folders.
     """
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
-    agent_dir = folder / "agents" / agent_id
+    agent_dir = _project_child(
+        project_id,
+        "agents",
+        _safe_segment(agent_id, "agent ID"),
+    )
     brief_file = agent_dir / "brief.json"
     if not brief_file.exists():
         raise HTTPException(404, f"Agent '{agent_id}' has no brief.json")
@@ -718,7 +793,7 @@ async def upload_document(
     Doc-to-agent mapping is handled automatically by /mcs-research
     (auto-detection), not at upload time.
     """
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
@@ -769,7 +844,7 @@ async def upload_document(
         except ImportError:
             conversion_error = "markitdown not installed — run: pip install 'markitdown[all]'"
         except Exception as e:
-            conversion_error = f"Conversion failed: {str(e)[:200]}"
+            conversion_error = "Document conversion failed"
 
     # Check if manifest exists — if so, this is a new unprocessed doc
     brief_outdated = False
@@ -791,7 +866,7 @@ async def upload_document(
 @app.post("/api/projects/{project_id}/paste")
 async def paste_text(project_id: str, request: Request):
     """Save pasted text as a markdown file in docs/."""
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
@@ -831,7 +906,7 @@ async def doc_status(project_id: str):
 
     Returns whether an incremental update is needed (for the dashboard badge/button).
     """
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
@@ -891,7 +966,7 @@ async def doc_status(project_id: str):
 @app.delete("/api/projects/{project_id}")
 async def delete_project(project_id: str):
     """Delete an entire project and all its contents."""
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
     shutil.rmtree(str(folder))
@@ -901,8 +976,11 @@ async def delete_project(project_id: str):
 @app.delete("/api/projects/{project_id}/agents/{agent_id}")
 async def delete_agent(project_id: str, agent_id: str):
     """Delete an agent and all its files."""
-    folder = BUILD_GUIDES / project_id
-    agent_dir = folder / "agents" / agent_id
+    agent_dir = _project_child(
+        project_id,
+        "agents",
+        _safe_segment(agent_id, "agent ID"),
+    )
     if not agent_dir.is_dir():
         raise HTTPException(404, f"Agent '{agent_id}' not found")
     shutil.rmtree(str(agent_dir))
@@ -912,16 +990,16 @@ async def delete_agent(project_id: str, agent_id: str):
 @app.get("/api/projects/{project_id}/docs/{filename}/raw")
 async def serve_doc_raw(project_id: str, filename: str):
     """Serve a raw document file (images, PDFs, etc.) from docs/."""
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
-    safe = re.sub(r"[^\w\-.]", "_", filename)
-    docs_dir = folder / "docs"
-    target = docs_dir / safe
+    safe = _safe_segment(filename, "document name")
+    docs_dir = _project_child(project_id, "docs")
+    target = _resolve_under(docs_dir, safe)
     if not target.exists():
         # Also check project root (some files saved there)
-        target = folder / safe
+        target = _resolve_under(folder, safe)
     if not target.exists():
         raise HTTPException(404, f"File '{safe}' not found")
 
@@ -935,13 +1013,13 @@ async def serve_doc_raw(project_id: str, filename: str):
 @app.delete("/api/projects/{project_id}/docs/{filename}")
 async def delete_doc(project_id: str, filename: str):
     """Delete a document from the project's docs/ folder."""
-    folder = BUILD_GUIDES / project_id
+    folder = _project_dir(project_id)
     if not folder.is_dir():
         raise HTTPException(404, f"Project '{project_id}' not found")
 
-    safe = re.sub(r"[^\w\-.]", "_", filename)
-    docs_dir = folder / "docs"
-    target = docs_dir / safe
+    safe = _safe_segment(filename, "document name")
+    docs_dir = _project_child(project_id, "docs")
+    target = _resolve_under(docs_dir, safe)
     if not target.exists():
         raise HTTPException(404, f"File '{safe}' not found in docs/")
 
@@ -1059,7 +1137,12 @@ if DIST_DIR.exists():
 async def spa_catchall(full_path: str):
     """SPA catch-all — serve static file if it exists, else index.html."""
     # Try serving a static file from dist/
-    static_file = DIST_DIR / full_path
+    static_parts = [
+        _safe_segment(part, "static path segment")
+        for part in full_path.split("/")
+        if part
+    ]
+    static_file = _resolve_under(DIST_DIR, *static_parts)
     if static_file.is_file() and DIST_DIR.exists():
         return FileResponse(str(static_file))
     # Fall back to index.html for client-side routing
