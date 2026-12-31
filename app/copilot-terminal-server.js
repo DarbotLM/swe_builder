@@ -72,18 +72,14 @@ function resolveCopilot() {
 
 const COPILOT = resolveCopilot();
 
-function isAllowedLocalOrigin(origin) {
-  if (!origin) return false;
-  try {
-    const url = new URL(origin);
-    return (
-      (url.protocol === "http:" || url.protocol === "https:") &&
-      (url.hostname === "localhost" || url.hostname === "127.0.0.1")
-    );
-  } catch {
-    return false;
-  }
-}
+// Match the browser origins accepted by the FastAPI application.
+const appPort = Number(process.env.PORT || 8000);
+const browserOrigins = new Set(
+  [appPort, 8080].flatMap(port => [
+    `http://localhost:${port}`,
+    `http://127.0.0.1:${port}`,
+  ])
+);
 
 function boundedTerminalText(value) {
   if (typeof value !== "string" || value.length > 64 * 1024 || value.includes("\0")) {
@@ -96,7 +92,8 @@ const wss = new WebSocket.Server({
   host: "127.0.0.1",
   port: PORT,
   maxPayload: 64 * 1024,
-  verifyClient: ({ origin }) => isAllowedLocalOrigin(origin),
+  path: "/ws",
+  verifyClient: ({ origin }) => browserOrigins.has(origin),
 });
 
 wss.on("error", (err) => {
